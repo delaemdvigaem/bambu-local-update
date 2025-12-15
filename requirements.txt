@@ -1,0 +1,21 @@
+# Bambu Lab Firmware Updater
+# Cross-platform CLI tool for updating Bambu Lab 3D printers
+
+# MQTT client
+paho-mqtt>=1.6.1
+
+# Network discovery (mDNS/Bonjour)
+zeroconf>=0.131.0
+
+# HTTP requests
+aiohttp>=3.9.0
+
+# HTML parsing
+beautifulsoup4>=4.12.0
+
+# Rich terminal UI
+rich>=13.7.0
+
+# SSL support
+certifi>=2024.0.0
+
