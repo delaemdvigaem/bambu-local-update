@@ -11,25 +11,227 @@ import sys
 import json
 import time
 import socket
-import asyncio
-import threading
-from dataclasses import dataclass, field
+import argparse
+import logging
+import platform
+from datetime import datetime
+from pathlib import Path
+from dataclasses import dataclass
 from typing import Optional
 
-import aiohttp
-from bs4 import BeautifulSoup
+import cloudscraper
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
 from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich.live import Live
-from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 import paho.mqtt.client as mqtt
 
 console = Console()
 
-# Bambu Lab printer models mapping
+# ============================================================================
+# LOGGING SETUP
+# ============================================================================
+
+def get_log_path() -> Path:
+    """Get platform-appropriate log file path."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"bambu_updater_{timestamp}.log"
+    
+    # Try current directory first, then temp
+    try:
+        log_path = Path.cwd() / filename
+        log_path.touch()
+        return log_path
+    except Exception:
+        pass
+    
+    # Fallback to temp directory
+    if platform.system() == "Windows":
+        temp_dir = Path.home() / "AppData" / "Local" / "Temp"
+    else:
+        temp_dir = Path("/tmp")
+    
+    return temp_dir / filename
+
+
+LOG_PATH = get_log_path()
+
+# Configure logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler(LOG_PATH, encoding='utf-8'),
+    ]
+)
+logger = logging.getLogger("bambu_updater")
+
+# Log system info at startup
+logger.info("=" * 60)
+logger.info("Bambu Lab Firmware Updater started")
+logger.info(f"Platform: {platform.system()} {platform.release()}")
+logger.info(f"Python: {platform.python_version()}")
+logger.info(f"Log file: {LOG_PATH}")
+logger.info("=" * 60)
+
+# ============================================================================
+# LOCALIZATION
+# ============================================================================
+
+LANG = "en"  # Default language
+
+TEXTS = {
+    "en": {
+        "select_language": "Select language / Выберите язык",
+        "banner_title": "🖨️  Bambu Lab Firmware Updater",
+        "banner_subtitle": "Update Chinese region-locked printers via LAN (no cloud needed)",
+        
+        "step1_title": "Step 1: Connection info",
+        "step1_hint_title": "📍 Where to find",
+        "step1_hint": (
+            "[bold]On your printer go to:[/bold]\n"
+            "  Settings → Network → LAN Only Mode\n\n"
+            "[dim]Enable LAN Only Mode if disabled.[/dim]\n"
+            "[dim]You'll see IP Address and Access Code there.[/dim]"
+        ),
+        "enter_ip": "Enter printer IP address",
+        "enter_access_code": "Enter Access Code (8 digits)",
+        "printer_found": "✓ Printer found at",
+        "printer_not_found": "⚠ Could not connect to",
+        "continue_anyway": "Continue anyway?",
+        
+        "step2_title": "Step 2: Serial Number",
+        "step2_hint_title": "📍 Where to find", 
+        "step2_hint": (
+            "[bold]On your printer go to:[/bold]\n"
+            "  Settings → Device\n\n"
+            "[dim]Serial Number is displayed there (e.g., 01P00A123456789)[/dim]"
+        ),
+        "enter_serial": "Enter Serial Number",
+        
+        "step3_title": "Step 3: Printer model",
+        "select_model": "Select your printer model",
+        
+        "step4_title": "Step 4: Fetching firmware",
+        "checking": "Checking",
+        "found": "✓",
+        "not_found": "✗ Not found",
+        "firmware_not_found": "Could not find firmware for",
+        "enter_url_manually": "Would you like to enter firmware URL manually?",
+        "enter_firmware_url": "Enter firmware JSON URL",
+        "enter_version": "Enter version (e.g., 01.05.02.00)",
+        
+        "step5_title": "Step 5: Confirm update",
+        "update_summary": "Update Summary",
+        "param": "Parameter",
+        "value": "Value",
+        "proceed_update": "Proceed with firmware update?",
+        "cancelled": "Update cancelled.",
+        
+        "step6_title": "Step 6: Updating",
+        "connecting": "Connecting to",
+        "connected": "✓ Connected to printer!",
+        "subscribed": "Subscribed to:",
+        "connection_failed": "✗ Connection failed:",
+        "sending_command": "Sending upgrade command:",
+        "version": "Version",
+        "command_sent": "✓ Upgrade command sent successfully!",
+        "check_printer": "Check your printer screen for update progress.",
+        "update_time": "This may take 10-30 minutes. Do not power off the printer.",
+        "warning_reboot": "⚠️  IF UPDATE FAILS: Reboot the printer and try again!",
+        "warning_step": "💡 TIP: Update step by step (e.g. 01.03→01.04→01.05→01.06→01.07)",
+        "connect_failed_tips": "Failed to connect to printer. Check:",
+        "tip1": "- Printer is on and connected to network",
+        "tip2": "- Access code is correct",
+        "tip3": "- LAN mode is enabled on printer",
+        "done": "Done! Check your printer for update status.",
+        
+        "error_bad_password": "Bad username or password (check access code)",
+        "log_saved": "Log file saved to:",
+        "log_hint": "If you have issues, send this file for support.",
+    },
+    "ru": {
+        "select_language": "Select language / Выберите язык",
+        "banner_title": "🖨️  Bambu Lab Firmware Updater",
+        "banner_subtitle": "Обновление китайских принтеров через локальную сеть (без облака)",
+        
+        "step1_title": "Шаг 1: Данные для подключения",
+        "step1_hint_title": "📍 Где найти",
+        "step1_hint": (
+            "[bold]На принтере перейдите:[/bold]\n"
+            "  Settings → Network → LAN Only Mode\n\n"
+            "[dim]Включите LAN Only Mode если выключен.[/dim]\n"
+            "[dim]Там вы увидите IP Address и Access Code.[/dim]"
+        ),
+        "enter_ip": "Введите IP-адрес принтера",
+        "enter_access_code": "Введите Access Code (8 цифр)",
+        "printer_found": "✓ Принтер найден:",
+        "printer_not_found": "⚠ Не удалось подключиться к",
+        "continue_anyway": "Продолжить всё равно?",
+        
+        "step2_title": "Шаг 2: Серийный номер",
+        "step2_hint_title": "📍 Где найти",
+        "step2_hint": (
+            "[bold]На принтере перейдите:[/bold]\n"
+            "  Settings → Device\n\n"
+            "[dim]Серийный номер отображается там (например, 01P00A123456789)[/dim]"
+        ),
+        "enter_serial": "Введите Serial Number",
+        
+        "step3_title": "Шаг 3: Модель принтера",
+        "select_model": "Выберите модель принтера",
+        
+        "step4_title": "Шаг 4: Получение прошивки",
+        "checking": "Проверяю",
+        "found": "✓",
+        "not_found": "✗ Не найдено",
+        "firmware_not_found": "Не удалось найти прошивку для",
+        "enter_url_manually": "Хотите ввести URL прошивки вручную?",
+        "enter_firmware_url": "Введите URL прошивки (JSON)",
+        "enter_version": "Введите версию (например, 01.05.02.00)",
+        
+        "step5_title": "Шаг 5: Подтверждение",
+        "update_summary": "Сводка обновления",
+        "param": "Параметр",
+        "value": "Значение",
+        "proceed_update": "Начать обновление прошивки?",
+        "cancelled": "Обновление отменено.",
+        
+        "step6_title": "Шаг 6: Обновление",
+        "connecting": "Подключение к",
+        "connected": "✓ Подключено к принтеру!",
+        "subscribed": "Подписка на:",
+        "connection_failed": "✗ Ошибка подключения:",
+        "sending_command": "Отправка команды обновления:",
+        "version": "Версия",
+        "command_sent": "✓ Команда обновления отправлена!",
+        "check_printer": "Проверьте экран принтера для отслеживания прогресса.",
+        "update_time": "Обновление займёт 10-30 минут. Не выключайте принтер.",
+        "warning_reboot": "⚠️  ЕСЛИ ОШИБКА: Перезагрузите принтер и попробуйте снова!",
+        "warning_step": "💡 СОВЕТ: Обновляйтесь пошагово (напр. 01.03→01.04→01.05→01.06→01.07)",
+        "connect_failed_tips": "Не удалось подключиться. Проверьте:",
+        "tip1": "- Принтер включен и подключён к сети",
+        "tip2": "- Access code правильный",
+        "tip3": "- LAN Only Mode включен на принтере",
+        "done": "Готово! Проверьте статус обновления на принтере.",
+        
+        "error_bad_password": "Неверный access code",
+        "log_saved": "Лог-файл сохранён:",
+        "log_hint": "Если возникли проблемы, отправьте этот файл для поддержки.",
+    }
+}
+
+
+def t(key: str) -> str:
+    """Get translated text."""
+    return TEXTS.get(LANG, TEXTS["en"]).get(key, key)
+
+
+# ============================================================================
+# DATA CLASSES
+# ============================================================================
+
 PRINTER_MODELS = {
     "X1": {"code": "BL-P001", "name": "X1 / X1 Carbon"},
     "X1E": {"code": "C13", "name": "X1E"},
@@ -51,7 +253,7 @@ FIRMWARE_PAGES = {
 
 @dataclass
 class BambuPrinter:
-    """Represents a discovered Bambu Lab printer."""
+    """Represents a Bambu Lab printer."""
     name: str
     ip: str
     port: int = 8883
@@ -69,163 +271,84 @@ class FirmwareInfo:
     device_code: str
 
 
-class PrinterScanner(ServiceListener):
-    """Scans the network for Bambu Lab printers using mDNS."""
-    
-    def __init__(self):
-        self.printers: list[BambuPrinter] = []
-        self._lock = threading.Lock()
-    
-    def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        pass
-    
-    def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        pass
-    
-    def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        info = zc.get_service_info(type_, name)
-        if info:
-            addresses = info.parsed_addresses()
-            if addresses:
-                ip = addresses[0]
-                printer_name = name.replace("._bambu._tcp.local.", "").replace(type_.replace("_tcp.local.", ""), "").strip("._")
-                
-                # Try to extract serial from name
-                serial = ""
-                if "Bambu" in printer_name or "BL" in printer_name:
-                    parts = printer_name.split()
-                    if len(parts) > 1:
-                        serial = parts[-1]
-                
-                with self._lock:
-                    # Avoid duplicates
-                    if not any(p.ip == ip for p in self.printers):
-                        self.printers.append(BambuPrinter(
-                            name=printer_name,
-                            ip=ip,
-                            serial=serial
-                        ))
+# ============================================================================
+# NETWORK
+# ============================================================================
 
-
-def scan_network_mdns(timeout: float = 5.0) -> list[BambuPrinter]:
-    """Scan network for Bambu Lab printers using mDNS."""
-    zeroconf = Zeroconf()
-    listener = PrinterScanner()
-    
-    # Bambu Lab uses these service types
-    service_types = [
-        "_bambu._tcp.local.",
-        "_bambulab._tcp.local.", 
-        "_http._tcp.local.",
-    ]
-    
-    browsers = []
-    for service_type in service_types:
-        try:
-            browser = ServiceBrowser(zeroconf, service_type, listener)
-            browsers.append(browser)
-        except Exception:
-            pass
-    
-    time.sleep(timeout)
-    zeroconf.close()
-    
-    return listener.printers
-
-
-def scan_network_ports(subnet: str = None, timeout: float = 0.5) -> list[BambuPrinter]:
-    """Scan network for Bambu Lab printers by checking port 8883."""
-    printers = []
-    
-    if subnet is None:
-        # Try to detect local subnet
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            local_ip = s.getsockname()[0]
-            s.close()
-            subnet = ".".join(local_ip.split(".")[:-1])
-        except Exception:
-            subnet = "192.168.1"
-    
-    def check_host(ip: str) -> Optional[BambuPrinter]:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            result = sock.connect_ex((ip, 8883))
-            sock.close()
-            if result == 0:
-                return BambuPrinter(name=f"Bambu Printer", ip=ip)
-        except Exception:
-            pass
-        return None
-    
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-    ) as progress:
-        task = progress.add_task(f"[cyan]Scanning {subnet}.0/24...", total=254)
-        
-        threads = []
-        results = []
-        
-        for i in range(1, 255):
-            ip = f"{subnet}.{i}"
-            t = threading.Thread(target=lambda ip=ip: results.append(check_host(ip)))
-            threads.append(t)
-            t.start()
-        
-        for t in threads:
-            t.join()
-            progress.advance(task)
-    
-    printers = [r for r in results if r is not None]
-    return printers
-
-
-async def fetch_firmware_url(session: aiohttp.ClientSession, url: str) -> Optional[str]:
-    """Fetch firmware download URL from Bambu Lab website."""
+def check_printer_connection(ip: str, port: int = 8883, timeout: float = 2.0) -> bool:
+    """Check if printer is reachable on MQTT port."""
+    logger.info(f"Checking connection to {ip}:{port}")
     try:
-        async with session.get(url) as response:
-            text = await response.text()
-            soup = BeautifulSoup(text, 'html.parser')
-            
-            # Try multiple selectors for offline firmware link
-            selectors = [
-                'a[href*="offline"]',
-                'a:contains("Offline")',
-                '.download-link',
-                'a[href*=".zip"]',
-            ]
-            
-            # Look for offline firmware URL in the page
-            for link in soup.find_all('a', href=True):
-                href = link.get('href', '')
-                if 'offline' in href.lower() and '.zip' in href.lower():
-                    return href
-            
-            # Try the specific selector from original script
-            selector = soup.select_one("#__next > div > div > div > div.portal-css-npiem8 > div.pageContent.MuiBox-root.portal-css-0 > div > div > div.portal-css-1v0qi56 > div.flex > div.detailContent > div > div > div.portal-css-kyyjle > div.top > div.versionContent > div > div.linkContent.pc > a:nth-child(2)")
-            if selector:
-                return selector.get("href")
-                
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((ip, port))
+        sock.close()
+        success = result == 0
+        logger.info(f"Connection check result: {'OK' if success else 'FAILED'} (code: {result})")
+        return success
     except Exception as e:
-        console.print(f"[red]Error fetching {url}: {e}[/red]")
+        logger.error(f"Connection check error: {e}")
+        return False
+
+
+# ============================================================================
+# FIRMWARE FETCHING (from fetch.py logic)
+# ============================================================================
+
+def fetch_firmware_url(url: str) -> Optional[str]:
+    """Fetch firmware download URL from Bambu Lab website using cloudscraper."""
+    logger.info(f"Fetching firmware page: {url}")
+    try:
+        scraper = cloudscraper.create_scraper()
+        response = scraper.get(url)
+        logger.info(f"Response status: {response.status_code}")
+        text = response.text
+        logger.debug(f"Response length: {len(text)} bytes")
+        
+        # Search for offline firmware URL in the raw HTML
+        pattern = r'https://public-cdn\.bblmw\.com/upgrade/device/offline/[^"]+\.zip'
+        match = re.search(pattern, text)
+        
+        if match:
+            href = match.group(0)
+            logger.info(f"Found firmware URL: {href}")
+            return href
+        
+        logger.warning("No firmware URL found in page")
+        if 'public-cdn' in text:
+            logger.debug("'public-cdn' found but pattern didn't match")
+        else:
+            logger.debug("'public-cdn' not in page - possible Cloudflare block")
+                    
+    except Exception as e:
+        logger.error(f"Error fetching firmware: {e}", exc_info=True)
+        console.print(f"[red]Error: {e}[/red]")
     return None
 
 
-def parse_firmware_url(url: str) -> Optional[FirmwareInfo]:
-    """Parse firmware URL to extract version and device info."""
-    # Pattern: offline/{device_code}/{version}/{hash}/offline-{filename}.zip
-    pattern = r"offline\/([\w-]+)\/([\d\.]+)\/([\w]+)\/offline-([\w\-\.]+)\.zip"
-    match = re.search(pattern, url)
+def parse_firmware_url(offline_url: str) -> Optional[FirmwareInfo]:
+    """Parse offline firmware URL to extract version info and build OTA URL."""
+    logger.info(f"Parsing firmware URL: {offline_url}")
+    
+    # Pattern: offline/{device}/{version}/{hash}/offline-{filename}.zip
+    # Example: offline/N1/01.07.00.00/3b63468a6f/offline-ota-n1_v01.07.00.00-20251024143133.zip
+    pattern = r"offline/([\w-]+)/([\d\.]+)/(\w+)/offline-([\w\-\.]+)\.zip"
+    match = re.search(pattern, offline_url)
     
     if match:
         device_code, version, product_hash, filename = match.groups()
+        logger.info(f"Parsed: device={device_code}, version={version}, hash={product_hash}")
         
-        # Build the OTA JSON URL
-        ota_url = f"https://public-cdn.bblmw.com/upgrade/device/{device_code}/{version}/product/{product_hash}/{filename}.json.sig"
+        # Build OTA JSON URL
+        # Example: https://public-cdn.bblmw.com/upgrade/device/N1/01.07.00.00/product/3b63468a6f/ota-n1_v01.07.00.00-20251024143133.json.sig
+        # Remove 'offline-' prefix from filename for OTA URL
+        ota_filename = filename.replace("offline-", "")
+        ota_url = (
+            f"https://public-cdn.bblmw.com/upgrade/device/{device_code}/"
+            f"{version}/product/{product_hash}/{ota_filename}.json.sig"
+        )
+        
+        logger.info(f"Built OTA URL: {ota_url}")
         
         return FirmwareInfo(
             model=device_code,
@@ -233,46 +356,114 @@ def parse_firmware_url(url: str) -> Optional[FirmwareInfo]:
             url=ota_url,
             device_code=device_code
         )
+    
+    logger.error(f"Failed to parse firmware URL: {offline_url}")
     return None
 
 
-async def fetch_all_firmwares() -> dict[str, FirmwareInfo]:
-    """Fetch latest firmware info for all printer models."""
-    firmwares = {}
+def fetch_all_firmware_versions(model: str) -> list[FirmwareInfo]:
+    """Fetch all available firmware versions for a model."""
+    if model not in FIRMWARE_PAGES:
+        return []
     
-    async with aiohttp.ClientSession() as session:
-        for model, url in FIRMWARE_PAGES.items():
-            console.print(f"  [dim]Checking {model}...[/dim]")
-            firmware_url = await fetch_firmware_url(session, url)
-            
-            if firmware_url:
-                info = parse_firmware_url(firmware_url)
-                if info:
-                    firmwares[model] = info
-                    console.print(f"  [green]✓[/green] {model}: v{info.version}")
-                else:
-                    console.print(f"  [yellow]⚠[/yellow] {model}: Could not parse URL")
-            else:
-                console.print(f"  [red]✗[/red] {model}: Not found")
+    url = FIRMWARE_PAGES[model]
+    device_code = PRINTER_MODELS[model]["code"]
     
-    return firmwares
+    # Map model to device code in URL
+    device_url_code = {
+        "X1": "BL-P001", "X1E": "C13", "P1P": "C11", "P1S": "C11",
+        "A1": "N2S", "A1mini": "N1"
+    }.get(model, device_code)
+    
+    logger.info(f"Fetching all firmware versions for {model} ({device_url_code})")
+    
+    try:
+        scraper = cloudscraper.create_scraper()
+        response = scraper.get(url)
+        
+        # Find all firmware URLs
+        pattern = rf'https://public-cdn\.bblmw\.com/upgrade/device/offline/({device_url_code})/([\d\.]+)/(\w+)/offline-([\w\-\.]+)\.zip'
+        matches = re.findall(pattern, response.text)
+        
+        # Build firmware list (unique versions)
+        seen = set()
+        firmwares = []
+        for device, version, hash_id, filename in matches:
+            if version not in seen:
+                seen.add(version)
+                ota_url = f"https://public-cdn.bblmw.com/upgrade/device/{device}/{version}/product/{hash_id}/{filename.replace('offline-', '')}.json.sig"
+                firmwares.append(FirmwareInfo(
+                    model=model,
+                    version=version,
+                    url=ota_url,
+                    device_code=device
+                ))
+        
+        # Sort by version descending
+        firmwares.sort(key=lambda f: f.version, reverse=True)
+        logger.info(f"Found {len(firmwares)} versions: {[f.version for f in firmwares]}")
+        return firmwares
+        
+    except Exception as e:
+        logger.error(f"Error fetching firmware versions: {e}")
+        return []
 
+
+def fetch_firmware_for_model(model: str) -> Optional[FirmwareInfo]:
+    """Fetch firmware info for a specific model (latest or user selected)."""
+    firmwares = fetch_all_firmware_versions(model)
+    
+    if not firmwares:
+        console.print(f"  [red]{t('not_found')}[/red]: {model}")
+        return None
+    
+    # Show available versions
+    console.print(f"\n  [green]{t('found')}[/green] {len(firmwares)} versions:")
+    
+    table = Table()
+    table.add_column("#", style="cyan", justify="center")
+    table.add_column(t("version"), style="green")
+    
+    for i, fw in enumerate(firmwares, 1):
+        table.add_row(str(i), fw.version)
+    
+    console.print(table)
+    
+    choice = Prompt.ask(
+        "Select version (1 = latest)",
+        default="1"
+    )
+    
+    try:
+        idx = int(choice) - 1
+        if 0 <= idx < len(firmwares):
+            selected = firmwares[idx]
+            logger.info(f"User selected firmware version: {selected.version}")
+            return selected
+    except ValueError:
+        pass
+    
+    return firmwares[0]  # Default to latest
+
+
+# ============================================================================
+# MQTT UPDATER
+# ============================================================================
 
 class MQTTUpdater:
     """Handles MQTT connection and firmware update commands."""
     
     def __init__(self, printer: BambuPrinter):
         self.printer = printer
-        self.client = mqtt.Client(protocol=mqtt.MQTTv311)
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311)
         self.connected = False
-        self.messages = []
         self._setup_client()
+        logger.info(f"MQTTUpdater initialized for {printer.ip} (serial: {printer.serial})")
     
     def _setup_client(self):
-        """Setup MQTT client with SSL and callbacks."""
+        """Setup MQTT client with SSL."""
         self.client.username_pw_set("bblp", self.printer.access_code)
         
-        # SSL context - disable certificate verification for local connection
         ssl_context = ssl.create_default_context()
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
@@ -280,188 +471,173 @@ class MQTTUpdater:
         self.client.tls_insecure_set(True)
         
         self.client.on_connect = self._on_connect
-        self.client.on_message = self._on_message
         self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
     
-    def _on_connect(self, client, userdata, flags, rc):
-        if rc == 0:
+    def _on_connect(self, client, userdata, flags, reason_code, properties):
+        logger.info(f"MQTT on_connect callback: rc={reason_code}, flags={flags}")
+        if reason_code == 0:
             self.connected = True
-            console.print("[green]✓ Connected to printer![/green]")
-            # Subscribe to report topic
+            console.print(f"[green]{t('connected')}[/green]")
             topic = f"device/{self.printer.serial}/report"
             client.subscribe(topic)
-            console.print(f"[dim]Subscribed to: {topic}[/dim]")
+            logger.info(f"Subscribed to topic: {topic}")
+            console.print(f"[dim]{t('subscribed')} {topic}[/dim]")
         else:
             error_messages = {
                 1: "Incorrect protocol version",
-                2: "Invalid client identifier", 
+                2: "Invalid client identifier",
                 3: "Server unavailable",
-                4: "Bad username or password (check access code)",
+                4: t("error_bad_password"),
                 5: "Not authorized",
             }
-            msg = error_messages.get(rc, f"Unknown error ({rc})")
-            console.print(f"[red]✗ Connection failed: {msg}[/red]")
+            msg = error_messages.get(reason_code.value, f"Error code: {reason_code}")
+            logger.error(f"MQTT connection failed: {msg} (rc={reason_code})")
+            console.print(f"[red]{t('connection_failed')} {msg}[/red]")
+    
+    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        self.connected = False
+        logger.info(f"MQTT disconnected: rc={reason_code}")
     
     def _on_message(self, client, userdata, msg):
+        """Log incoming messages."""
         try:
             payload = json.loads(msg.payload.decode())
-            self.messages.append(payload)
-            
-            # Check for upgrade status
-            if "print" in payload:
-                print_info = payload.get("print", {})
-                if "upgrade_state" in print_info:
-                    state = print_info["upgrade_state"]
-                    console.print(f"[cyan]Upgrade state: {state}[/cyan]")
+            logger.debug(f"MQTT message on {msg.topic}: {json.dumps(payload, indent=2)}")
         except Exception:
-            pass
-    
-    def _on_disconnect(self, client, userdata, rc):
-        self.connected = False
-        if rc != 0:
-            console.print("[yellow]Disconnected unexpectedly[/yellow]")
+            logger.debug(f"MQTT message on {msg.topic}: {msg.payload}")
     
     def connect(self, timeout: float = 10.0) -> bool:
         """Connect to the printer."""
+        logger.info(f"Connecting to MQTT broker at {self.printer.ip}:8883")
         try:
-            console.print(f"[dim]Connecting to {self.printer.ip}:8883...[/dim]")
+            console.print(f"[dim]{t('connecting')} {self.printer.ip}:8883...[/dim]")
             self.client.connect(self.printer.ip, 8883, keepalive=60)
             self.client.loop_start()
             
-            # Wait for connection
             start = time.time()
             while not self.connected and (time.time() - start) < timeout:
                 time.sleep(0.1)
             
+            if self.connected:
+                logger.info("MQTT connection successful")
+            else:
+                logger.error(f"MQTT connection timeout after {timeout}s")
+            
             return self.connected
         except Exception as e:
-            console.print(f"[red]Connection error: {e}[/red]")
+            logger.error(f"MQTT connection error: {e}", exc_info=True)
+            console.print(f"[red]{t('connection_failed')} {e}[/red]")
             return False
     
     def disconnect(self):
         """Disconnect from printer."""
+        logger.info("Disconnecting from MQTT")
         self.client.loop_stop()
         self.client.disconnect()
-    
-    def get_printer_info(self) -> Optional[dict]:
-        """Request printer info via MQTT."""
-        if not self.connected:
-            return None
-        
-        topic = f"device/{self.printer.serial}/request"
-        payload = {
-            "pushing": {
-                "sequence_id": "0",
-                "command": "pushall"
-            }
-        }
-        
-        self.client.publish(topic, json.dumps(payload))
-        time.sleep(2)  # Wait for response
-        
-        return self.messages[-1] if self.messages else None
     
     def send_upgrade_command(self, firmware: FirmwareInfo) -> bool:
         """Send firmware upgrade command."""
         if not self.connected:
-            console.print("[red]Not connected to printer[/red]")
+            logger.error("Cannot send upgrade command: not connected")
             return False
         
         topic = f"device/{self.printer.serial}/request"
         
-        # Upgrade command
+        # Format for Chinese printers (region-locked)
         payload = {
+            "user_id": "0",
             "upgrade": {
                 "sequence_id": "0",
-                "command": "start",
-                "src_id": 1,
-                "url": firmware.url,
-                "module": "ota",
-                "version": firmware.version
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": firmware.version,
+                        "url": firmware.url,
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": []
+                }
             }
         }
         
-        console.print(f"\n[bold]Sending upgrade command:[/bold]")
-        console.print(f"  Version: [cyan]{firmware.version}[/cyan]")
+        logger.info(f"Sending upgrade command to {topic}")
+        logger.info(f"Payload: {json.dumps(payload, indent=2)}")
+        
+        console.print(f"\n[bold]{t('sending_command')}[/bold]")
+        console.print(f"  {t('version')}: [cyan]{firmware.version}[/cyan]")
         console.print(f"  URL: [dim]{firmware.url}[/dim]")
         
         try:
             result = self.client.publish(topic, json.dumps(payload))
+            logger.info(f"Publish result: rc={result.rc}")
+            
             if result.rc == mqtt.MQTT_ERR_SUCCESS:
-                console.print("[green]✓ Upgrade command sent successfully![/green]")
-                console.print("[yellow]Check your printer screen for update progress.[/yellow]")
+                logger.info("Upgrade command sent successfully")
+                console.print(f"[green]{t('command_sent')}[/green]")
+                console.print(f"[yellow]{t('check_printer')}[/yellow]")
+                console.print(f"[yellow]{t('update_time')}[/yellow]")
+                console.print()
+                console.print(Panel(
+                    f"[bold red]{t('warning_reboot')}[/bold red]\n\n"
+                    f"[bold cyan]{t('warning_step')}[/bold cyan]",
+                    title="⚠️ IMPORTANT / ВАЖНО",
+                    border_style="red"
+                ))
                 return True
             else:
-                console.print(f"[red]Failed to send command: {result.rc}[/red]")
-                return False
+                logger.error(f"Publish failed with rc={result.rc}")
         except Exception as e:
-            console.print(f"[red]Error sending command: {e}[/red]")
-            return False
+            logger.error(f"Error sending upgrade command: {e}", exc_info=True)
+            console.print(f"[red]Error: {e}[/red]")
+        return False
 
+
+# ============================================================================
+# UI
+# ============================================================================
 
 def display_banner():
     """Display application banner."""
-    banner = """
-╔══════════════════════════════════════════════════════════╗
-║        🖨️  Bambu Lab Firmware Updater  🖨️                ║
-║     Cross-platform CLI tool for firmware updates         ║
-╚══════════════════════════════════════════════════════════╝
-    """
+    banner = f"[bold]{t('banner_title')}[/bold]\n\n{t('banner_subtitle')}"
     console.print(Panel(banner, style="bold blue"))
 
 
-def select_printer(printers: list[BambuPrinter]) -> Optional[BambuPrinter]:
-    """Display printer selection menu."""
-    if not printers:
-        console.print("[yellow]No printers found![/yellow]")
-        return None
+def show_log_info():
+    """Show log file location."""
+    console.print(f"\n[dim]{'─' * 50}[/dim]")
+    console.print(f"[dim]{t('log_saved')}[/dim]")
+    console.print(f"[cyan]{LOG_PATH}[/cyan]")
+    console.print(f"[dim]{t('log_hint')}[/dim]")
+
+
+def select_language() -> str:
+    """Ask user to select language."""
+    console.print("\n[bold]Select language / Выберите язык:[/bold]")
+    console.print("  1. English")
+    console.print("  2. Русский")
     
-    table = Table(title="Found Printers")
-    table.add_column("#", style="cyan", justify="center")
-    table.add_column("Name", style="green")
-    table.add_column("IP Address", style="yellow")
-    table.add_column("Serial", style="dim")
-    
-    for i, printer in enumerate(printers, 1):
-        table.add_row(str(i), printer.name, printer.ip, printer.serial or "Unknown")
-    
-    console.print(table)
-    
-    choice = Prompt.ask(
-        "\nSelect printer number (or 'm' for manual IP)",
-        default="1"
-    )
-    
-    if choice.lower() == 'm':
-        ip = Prompt.ask("Enter printer IP address")
-        return BambuPrinter(name="Manual", ip=ip)
-    
-    try:
-        idx = int(choice) - 1
-        if 0 <= idx < len(printers):
-            return printers[idx]
-    except ValueError:
-        pass
-    
-    console.print("[red]Invalid selection[/red]")
-    return None
+    choice = Prompt.ask("\nChoice / Выбор", choices=["1", "2"], default="1")
+    return "ru" if choice == "2" else "en"
 
 
 def select_model() -> str:
     """Display model selection menu."""
-    table = Table(title="Printer Models")
+    table = Table(title=t("select_model"))
     table.add_column("#", style="cyan", justify="center")
     table.add_column("Model", style="green")
-    table.add_column("Device Code", style="dim")
     
     models = list(PRINTER_MODELS.keys())
     for i, model in enumerate(models, 1):
         info = PRINTER_MODELS[model]
-        table.add_row(str(i), info["name"], info["code"])
+        table.add_row(str(i), info["name"])
     
     console.print(table)
     
-    choice = Prompt.ask("Select your printer model", default="1")
+    choice = Prompt.ask(t("select_model"), default="1")
     
     try:
         idx = int(choice) - 1
@@ -470,134 +646,184 @@ def select_model() -> str:
     except ValueError:
         pass
     
-    return "X1"  # Default
+    return "P1S"  # Default
 
+
+# ============================================================================
+# MAIN
+# ============================================================================
 
 def main():
     """Main application entry point."""
+    global LANG
+    
+    # Select language first
+    LANG = select_language()
+    logger.info(f"Language selected: {LANG}")
+    
     display_banner()
     
-    # Step 1: Scan for printers
-    console.print("\n[bold cyan]Step 1: Scanning for printers...[/bold cyan]")
+    # Step 1: Connection info
+    console.print(f"\n[bold cyan]{t('step1_title')}[/bold cyan]")
+    console.print(Panel(t("step1_hint"), title=t("step1_hint_title"), border_style="blue"))
     
-    scan_method = Prompt.ask(
-        "Scan method",
-        choices=["mdns", "port", "manual"],
-        default="mdns"
-    )
+    ip = Prompt.ask(f"\n{t('enter_ip')}")
+    logger.info(f"User entered IP: {ip}")
     
-    printers = []
-    if scan_method == "mdns":
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-        ) as progress:
-            progress.add_task("[cyan]Scanning network via mDNS...", total=None)
-            printers = scan_network_mdns(timeout=5.0)
-    elif scan_method == "port":
-        subnet = Prompt.ask("Enter subnet (e.g., 192.168.1)", default="192.168.1")
-        printers = scan_network_ports(subnet=subnet)
+    if check_printer_connection(ip):
+        console.print(f"[green]{t('printer_found')} {ip}[/green]")
     else:
-        ip = Prompt.ask("Enter printer IP address")
-        printers = [BambuPrinter(name="Manual", ip=ip)]
+        console.print(f"[yellow]{t('printer_not_found')} {ip}:8883[/yellow]")
+        if not Confirm.ask(t("continue_anyway")):
+            return
     
-    # Select printer
-    printer = select_printer(printers)
-    if not printer:
-        console.print("[red]No printer selected. Exiting.[/red]")
-        return
+    access_code = Prompt.ask(t("enter_access_code"))
     
-    # Step 2: Get printer details
-    console.print(f"\n[bold cyan]Step 2: Configure printer details[/bold cyan]")
+    # Step 2: Serial number
+    console.print(f"\n[bold cyan]{t('step2_title')}[/bold cyan]")
+    console.print(Panel(t("step2_hint"), title=t("step2_hint_title"), border_style="blue"))
     
-    if not printer.serial:
-        printer.serial = Prompt.ask("Enter printer Serial Number (e.g., 01S00C123456789)")
+    serial = Prompt.ask(f"\n{t('enter_serial')}")
+    logger.info(f"User entered serial: {serial}")
     
+    # Step 3: Model
+    console.print(f"\n[bold cyan]{t('step3_title')}[/bold cyan]")
     model = select_model()
-    printer.model = model
+    logger.info(f"User selected model: {model}")
     
-    printer.access_code = Prompt.ask("Enter Access Code (8 digits)", password=True)
+    # Step 4: Fetch firmware
+    console.print(f"\n[bold cyan]{t('step4_title')}[/bold cyan]")
     
-    # Step 3: Fetch firmware info
-    console.print(f"\n[bold cyan]Step 3: Fetching latest firmware...[/bold cyan]")
+    firmware = fetch_firmware_for_model(model)
     
-    firmwares = asyncio.run(fetch_all_firmwares())
-    
-    if model not in firmwares:
-        console.print(f"[red]Could not find firmware for {model}[/red]")
+    if not firmware:
+        logger.error(f"Could not find firmware for model: {model}")
+        console.print(f"[red]{t('firmware_not_found')} {model}[/red]")
         
-        # Allow manual URL entry
-        if Confirm.ask("Would you like to enter firmware URL manually?"):
-            url = Prompt.ask("Enter firmware JSON URL")
-            version = Prompt.ask("Enter version (e.g., 01.05.02.00)")
-            firmwares[model] = FirmwareInfo(
+        if Confirm.ask(t("enter_url_manually")):
+            url = Prompt.ask(t("enter_firmware_url"))
+            version = Prompt.ask(t("enter_version"))
+            firmware = FirmwareInfo(
                 model=model,
                 version=version,
                 url=url,
                 device_code=PRINTER_MODELS[model]["code"]
             )
+            logger.info(f"User entered manual firmware: {url} v{version}")
         else:
+            show_log_info()
             return
+    else:
+        logger.info(f"Found firmware: {firmware.version} - {firmware.url}")
     
-    firmware = firmwares[model]
+    # Step 5: Confirm
+    console.print(f"\n[bold cyan]{t('step5_title')}[/bold cyan]")
     
-    # Step 4: Confirm and update
-    console.print(f"\n[bold cyan]Step 4: Confirm update[/bold cyan]")
-    
-    table = Table(title="Update Summary")
-    table.add_column("Parameter", style="cyan")
-    table.add_column("Value", style="green")
-    table.add_row("Printer IP", printer.ip)
-    table.add_row("Serial Number", printer.serial)
+    table = Table(title=t("update_summary"))
+    table.add_column(t("param"), style="cyan")
+    table.add_column(t("value"), style="green")
+    table.add_row("IP", ip)
+    table.add_row("Serial", serial)
     table.add_row("Model", PRINTER_MODELS[model]["name"])
-    table.add_row("Firmware Version", firmware.version)
-    table.add_row("Firmware URL", firmware.url[:60] + "..." if len(firmware.url) > 60 else firmware.url)
+    table.add_row(t("version"), firmware.version)
     
     console.print(table)
     
-    if not Confirm.ask("\n[bold yellow]Proceed with firmware update?[/bold yellow]"):
-        console.print("[dim]Update cancelled.[/dim]")
+    if not Confirm.ask(f"\n[bold yellow]{t('proceed_update')}[/bold yellow]"):
+        console.print(f"[dim]{t('cancelled')}[/dim]")
         return
     
-    # Step 5: Connect and update
-    console.print(f"\n[bold cyan]Step 5: Updating firmware...[/bold cyan]")
+    # Step 6: Update
+    console.print(f"\n[bold cyan]{t('step6_title')}[/bold cyan]")
+    
+    printer = BambuPrinter(
+        name="Bambu Printer",
+        ip=ip,
+        serial=serial,
+        model=model,
+        access_code=access_code
+    )
     
     updater = MQTTUpdater(printer)
     
     if not updater.connect():
-        console.print("[red]Failed to connect to printer. Check:[/red]")
-        console.print("  - Printer is on and connected to network")
-        console.print("  - Access code is correct")
-        console.print("  - LAN mode is enabled on printer")
+        console.print(f"[red]{t('connect_failed_tips')}[/red]")
+        console.print(f"  {t('tip1')}")
+        console.print(f"  {t('tip2')}")
+        console.print(f"  {t('tip3')}")
+        show_log_info()
         return
     
     try:
-        # Send update command
-        if updater.send_upgrade_command(firmware):
-            console.print("\n[bold green]✓ Update initiated successfully![/bold green]")
-            console.print("[yellow]The printer will download and install the firmware.[/yellow]")
-            console.print("[yellow]This may take 10-30 minutes. Do not power off the printer.[/yellow]")
-            
-            # Monitor for a bit
-            if Confirm.ask("Monitor update progress?", default=False):
-                console.print("\n[dim]Monitoring... Press Ctrl+C to stop[/dim]")
-                try:
-                    while True:
-                        time.sleep(5)
-                        updater.get_printer_info()
-                except KeyboardInterrupt:
-                    console.print("\n[dim]Monitoring stopped.[/dim]")
+        updater.send_upgrade_command(firmware)
     finally:
         updater.disconnect()
     
-    console.print("\n[bold]Done! Check your printer for update status.[/bold]")
+    console.print(f"\n[bold]{t('done')}[/bold]")
+    
+    # Show log file path
+    show_log_info()
+
+
+def parse_args():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Bambu Lab Firmware Updater"
+    )
+    parser.add_argument("--ip", help="Printer IP address")
+    parser.add_argument("--serial", help="Printer serial number")
+    parser.add_argument("--model", choices=list(PRINTER_MODELS.keys()), help="Printer model")
+    parser.add_argument("--code", help="Access code (8 digits)")
+    parser.add_argument("--lang", choices=["en", "ru"], default="en", help="Language")
+    parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+    
+    return parser.parse_args()
+
+
+def main_cli():
+    """CLI entry point."""
+    global LANG
+    args = parse_args()
+    
+    # Direct mode with all arguments
+    if args.ip and args.serial and args.model and args.code:
+        LANG = args.lang
+        display_banner()
+        
+        console.print(f"\n[cyan]Direct update mode[/cyan]")
+        
+        printer = BambuPrinter(
+            name="CLI",
+            ip=args.ip,
+            serial=args.serial,
+            model=args.model,
+            access_code=args.code
+        )
+        
+        firmware = fetch_firmware_for_model(args.model)
+        if not firmware:
+            console.print(f"[red]{t('firmware_not_found')} {args.model}[/red]")
+            return
+        
+        if not args.yes:
+            if not Confirm.ask(t("proceed_update")):
+                return
+        
+        updater = MQTTUpdater(printer)
+        if updater.connect():
+            try:
+                updater.send_upgrade_command(firmware)
+            finally:
+                updater.disconnect()
+        return
+    
+    # Interactive mode
+    main()
 
 
 if __name__ == "__main__":
     try:
-        main()
+        main_cli()
     except KeyboardInterrupt:
-        console.print("\n[dim]Cancelled by user.[/dim]")
+        console.print("\n[dim]Cancelled.[/dim]")
         sys.exit(0)
-

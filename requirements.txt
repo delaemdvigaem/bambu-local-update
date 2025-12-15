@@ -7,11 +7,8 @@ paho-mqtt>=1.6.1
 # Network discovery (mDNS/Bonjour)
 zeroconf>=0.131.0
 
-# HTTP requests
-aiohttp>=3.9.0
-
-# HTML parsing
-beautifulsoup4>=4.12.0
+# HTTP requests with Cloudflare bypass
+cloudscraper>=1.2.71
 
 # Rich terminal UI
 rich>=13.7.0
