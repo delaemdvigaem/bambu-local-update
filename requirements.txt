@@ -1,18 +1,8 @@
 # Bambu Lab Firmware Updater
-# Cross-platform CLI tool for updating Bambu Lab 3D printers
+# Cross-platform CLI tool for updating Chinese region-locked Bambu Lab printers
 
 # MQTT client
-paho-mqtt>=1.6.1
-
-# Network discovery (mDNS/Bonjour)
-zeroconf>=0.131.0
-
-# HTTP requests with Cloudflare bypass
-cloudscraper>=1.2.71
+paho-mqtt>=2.0.0
 
 # Rich terminal UI
 rich>=13.7.0
-
-# SSL support
-certifi>=2024.0.0
-

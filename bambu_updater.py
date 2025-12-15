@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 Bambu Lab Firmware Updater
-Cross-platform CLI tool for updating Bambu Lab 3D printers via MQTT.
+Update Chinese region-locked Bambu Lab printers to the last "safe" firmware version
+that still allows MQTT updates. After this version, only SD card updates work.
+
 Works on Linux, macOS, and Windows.
 """
 
-import re
 import ssl
 import sys
 import json
@@ -18,13 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
+from threading import Event, Lock
 
-import cloudscraper
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
-from rich.progress import Progress, SpinnerColumn, TextColumn
 import paho.mqtt.client as mqtt
 
 console = Console()
@@ -38,7 +38,6 @@ def get_log_path() -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"bambu_updater_{timestamp}.log"
     
-    # Try current directory first, then temp
     try:
         log_path = Path.cwd() / filename
         log_path.touch()
@@ -46,7 +45,6 @@ def get_log_path() -> Path:
     except Exception:
         pass
     
-    # Fallback to temp directory
     if platform.system() == "Windows":
         temp_dir = Path.home() / "AppData" / "Local" / "Temp"
     else:
@@ -57,7 +55,6 @@ def get_log_path() -> Path:
 
 LOG_PATH = get_log_path()
 
-# Configure logging
 logging.basicConfig(
     level=logging.DEBUG,
     format='%(asctime)s [%(levelname)s] %(message)s',
@@ -67,7 +64,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bambu_updater")
 
-# Log system info at startup
 logger.info("=" * 60)
 logger.info("Bambu Lab Firmware Updater started")
 logger.info(f"Platform: {platform.system()} {platform.release()}")
@@ -79,13 +75,13 @@ logger.info("=" * 60)
 # LOCALIZATION
 # ============================================================================
 
-LANG = "en"  # Default language
+LANG = "en"
 
 TEXTS = {
     "en": {
         "select_language": "Select language / Выберите язык",
         "banner_title": "🖨️  Bambu Lab Firmware Updater",
-        "banner_subtitle": "Update Chinese region-locked printers via LAN (no cloud needed)",
+        "banner_subtitle": "Update Chinese region-locked printers to last MQTT-compatible firmware",
         
         "step1_title": "Step 1: Connection info",
         "step1_hint_title": "📍 Where to find",
@@ -113,23 +109,15 @@ TEXTS = {
         "step3_title": "Step 3: Printer model",
         "select_model": "Select your printer model",
         
-        "step4_title": "Step 4: Fetching firmware",
-        "checking": "Checking",
-        "found": "✓",
-        "not_found": "✗ Not found",
-        "firmware_not_found": "Could not find firmware for",
-        "enter_url_manually": "Would you like to enter firmware URL manually?",
-        "enter_firmware_url": "Enter firmware JSON URL",
-        "enter_version": "Enter version (e.g., 01.05.02.00)",
-        
-        "step5_title": "Step 5: Confirm update",
+        "step4_title": "Step 4: Confirm update",
         "update_summary": "Update Summary",
         "param": "Parameter",
         "value": "Value",
+        "target_version": "Target version",
         "proceed_update": "Proceed with firmware update?",
         "cancelled": "Update cancelled.",
         
-        "step6_title": "Step 6: Updating",
+        "step5_title": "Step 5: Updating",
         "connecting": "Connecting to",
         "connected": "✓ Connected to printer!",
         "subscribed": "Subscribed to:",
@@ -139,13 +127,18 @@ TEXTS = {
         "command_sent": "✓ Upgrade command sent successfully!",
         "check_printer": "Check your printer screen for update progress.",
         "update_time": "This may take 10-30 minutes. Do not power off the printer.",
-        "warning_reboot": "⚠️  IF UPDATE FAILS: Reboot the printer and try again!",
-        "warning_step": "💡 TIP: Update step by step (e.g. 01.03→01.04→01.05→01.06→01.07)",
+        "warning_title": "⚠️ IMPORTANT",
+        "warning_text": (
+            "After this update, MQTT firmware updates will be BLOCKED.\n"
+            "Future updates will require SD card or official app."
+        ),
         "connect_failed_tips": "Failed to connect to printer. Check:",
         "tip1": "- Printer is on and connected to network",
         "tip2": "- Access code is correct",
         "tip3": "- LAN mode is enabled on printer",
         "done": "Done! Check your printer for update status.",
+        "monitor_prompt": "Monitor update progress? (recommended)",
+        "monitoring": "Monitoring update status... Press Ctrl+C to stop.",
         
         "error_bad_password": "Bad username or password (check access code)",
         "log_saved": "Log file saved to:",
@@ -154,7 +147,7 @@ TEXTS = {
     "ru": {
         "select_language": "Select language / Выберите язык",
         "banner_title": "🖨️  Bambu Lab Firmware Updater",
-        "banner_subtitle": "Обновление китайских принтеров через локальную сеть (без облака)",
+        "banner_subtitle": "Обновление китайских принтеров до последней MQTT-совместимой прошивки",
         
         "step1_title": "Шаг 1: Данные для подключения",
         "step1_hint_title": "📍 Где найти",
@@ -182,23 +175,15 @@ TEXTS = {
         "step3_title": "Шаг 3: Модель принтера",
         "select_model": "Выберите модель принтера",
         
-        "step4_title": "Шаг 4: Получение прошивки",
-        "checking": "Проверяю",
-        "found": "✓",
-        "not_found": "✗ Не найдено",
-        "firmware_not_found": "Не удалось найти прошивку для",
-        "enter_url_manually": "Хотите ввести URL прошивки вручную?",
-        "enter_firmware_url": "Введите URL прошивки (JSON)",
-        "enter_version": "Введите версию (например, 01.05.02.00)",
-        
-        "step5_title": "Шаг 5: Подтверждение",
+        "step4_title": "Шаг 4: Подтверждение",
         "update_summary": "Сводка обновления",
         "param": "Параметр",
         "value": "Значение",
+        "target_version": "Целевая версия",
         "proceed_update": "Начать обновление прошивки?",
         "cancelled": "Обновление отменено.",
         
-        "step6_title": "Шаг 6: Обновление",
+        "step5_title": "Шаг 5: Обновление",
         "connecting": "Подключение к",
         "connected": "✓ Подключено к принтеру!",
         "subscribed": "Подписка на:",
@@ -208,13 +193,18 @@ TEXTS = {
         "command_sent": "✓ Команда обновления отправлена!",
         "check_printer": "Проверьте экран принтера для отслеживания прогресса.",
         "update_time": "Обновление займёт 10-30 минут. Не выключайте принтер.",
-        "warning_reboot": "⚠️  ЕСЛИ ОШИБКА: Перезагрузите принтер и попробуйте снова!",
-        "warning_step": "💡 СОВЕТ: Обновляйтесь пошагово (напр. 01.03→01.04→01.05→01.06→01.07)",
+        "warning_title": "⚠️ ВАЖНО",
+        "warning_text": (
+            "После этого обновления MQTT-обновления будут ЗАБЛОКИРОВАНЫ.\n"
+            "Дальнейшие обновления только через SD-карту или офиц. приложение."
+        ),
         "connect_failed_tips": "Не удалось подключиться. Проверьте:",
         "tip1": "- Принтер включен и подключён к сети",
         "tip2": "- Access code правильный",
         "tip3": "- LAN Only Mode включен на принтере",
         "done": "Готово! Проверьте статус обновления на принтере.",
+        "monitor_prompt": "Понаблюдать прогресс обновления? (рекомендуется)",
+        "monitoring": "Слежение за статусом обновления... Нажмите Ctrl+C чтобы остановить.",
         
         "error_bad_password": "Неверный access code",
         "log_saved": "Лог-файл сохранён:",
@@ -229,27 +219,175 @@ def t(key: str) -> str:
 
 
 # ============================================================================
-# DATA CLASSES
+# HARDCODED FIRMWARE DATA
+# Last versions that allow MQTT updates on Chinese region-locked printers
 # ============================================================================
 
-PRINTER_MODELS = {
-    "X1": {"code": "BL-P001", "name": "X1 / X1 Carbon"},
-    "X1E": {"code": "C13", "name": "X1E"},
-    "P1P": {"code": "C11", "name": "P1P"},
-    "P1S": {"code": "C11", "name": "P1S"},
-    "A1": {"code": "N2S", "name": "A1"},
-    "A1mini": {"code": "N1", "name": "A1 Mini"},
+FIRMWARE_PAYLOADS = {
+    "A1": {
+        "name": "A1",
+        "version": "01.04.00.00",
+        "payload": {
+            "user_id": "0",
+            "upgrade": {
+                "sequence_id": "0",
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": "01.04.00.00",
+                        "url": "https://public-cdn.bblmw.com/upgrade/device/N2S/01.04.00.00/product/1496eccbb7/ota-n2s_v01.04.00.00-20241210144933.json.sig",
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": []
+                }
+            }
+        }
+    },
+    "A1mini": {
+        "name": "A1 Mini",
+        "version": "01.04.00.00",
+        "payload": {
+            "user_id": "0",
+            "upgrade": {
+                "sequence_id": "0",
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": "01.04.00.00",
+                        "url": "https://public-cdn.bblmw.com/upgrade/device/N1/01.04.00.00/product/1496eccbb7/ota-n1_v01.04.00.00-20241210144819.json.sig",
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": []
+                }
+            }
+        }
+    },
+    "P1": {
+        "name": "P1P / P1S",
+        "version": "01.07.00.00",
+        "payload": {
+            "user_id": "0",
+            "upgrade": {
+                "sequence_id": "0",
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": "01.07.00.00",
+                        "url": "https://public-cdn.bblmw.com/upgrade/device/C11/01.07.00.00/product/3b63468a6f/ota-p003_v01.07.00.00-20241210145014.json.sig",
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": [
+                        {
+                            "dev_model_name": "BL-A001",
+                            "address": 0,
+                            "device_id": "",
+                            "firmware": [
+                                {
+                                    "version": "00.00.06.49",
+                                    "force_update": False,
+                                    "url": "https://public-cdn.bblmw.com/upgrade/device/BL-A001/00.00.06.49/product/ef67633af9/ams-ota_v00.00.06.49-20241021110111.json.sig",
+                                    "description": "",
+                                    "status": "testing"
+                                }
+                            ],
+                            "firmware_current": None
+                        }
+                    ]
+                }
+            }
+        }
+    },
+    "X1": {
+        "name": "X1 / X1 Carbon",
+        "version": "01.08.05.00",
+        "payload": {
+            "user_id": "0",
+            "upgrade": {
+                "sequence_id": "0",
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": "01.08.05.00",
+                        "url": "https://public-cdn.bblmw.com/upgrade/device/BL-P001/01.08.05.00/product/02c0a59ff7/ota-p001_v01.08.05.00-20250312100742.json.sig",
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": [
+                        {
+                            "dev_model_name": "BL-A001",
+                            "address": 0,
+                            "device_id": "",
+                            "firmware": [
+                                {
+                                    "version": "00.00.06.49",
+                                    "force_update": False,
+                                    "url": "https://public-cdn.bblmw.com/upgrade/device/BL-A001/00.00.06.49/product/ef67633af9/ams-ota_v00.00.06.49-20241021110111.json.sig",
+                                    "description": "",
+                                    "status": "testing"
+                                }
+                            ],
+                            "firmware_current": None
+                        }
+                    ]
+                }
+            }
+        }
+    },
+    "X1E": {
+        "name": "X1E",
+        "version": "01.01.02.00",
+        "payload": {
+            "user_id": "0",
+            "upgrade": {
+                "sequence_id": "0",
+                "command": "upgrade_history",
+                "src_id": 2,
+                "firmware_optional": {
+                    "firmware": {
+                        "version": "01.01.02.00",
+                        "url": "https://public-cdn.bblmw.com/upgrade/device/C13/01.01.02.00/product/00723464fd/ota-c13_v01.01.02.00-20240716175336.json.sig",
+                        "force_update": False,
+                        "description": "",
+                        "status": "release"
+                    },
+                    "ams": [
+                        {
+                            "dev_model_name": "BL-A001",
+                            "address": 0,
+                            "device_id": "",
+                            "firmware": [
+                                {
+                                    "version": "00.00.06.49",
+                                    "force_update": False,
+                                    "url": "https://public-cdn.bblmw.com/upgrade/device/BL-A001/00.00.06.49/product/ef67633af9/ams-ota_v00.00.06.49-20241021110111.json.sig",
+                                    "description": "",
+                                    "status": "testing"
+                                }
+                            ],
+                            "firmware_current": None
+                        }
+                    ]
+                }
+            }
+        }
+    },
 }
 
-FIRMWARE_PAGES = {
-    "X1": "https://bambulab.com/en/support/firmware-download/x1",
-    "X1E": "https://bambulab.com/en/support/firmware-download/x1e",
-    "P1P": "https://bambulab.com/en/support/firmware-download/p1",
-    "P1S": "https://bambulab.com/en/support/firmware-download/p1",
-    "A1": "https://bambulab.com/en/support/firmware-download/a1",
-    "A1mini": "https://bambulab.com/en/support/firmware-download/a1-mini",
-}
 
+# ============================================================================
+# DATA CLASSES
+# ============================================================================
 
 @dataclass
 class BambuPrinter:
@@ -260,15 +398,6 @@ class BambuPrinter:
     serial: str = ""
     model: str = ""
     access_code: str = ""
-
-
-@dataclass
-class FirmwareInfo:
-    """Represents firmware information."""
-    model: str
-    version: str
-    url: str
-    device_code: str
 
 
 # ============================================================================
@@ -292,161 +421,6 @@ def check_printer_connection(ip: str, port: int = 8883, timeout: float = 2.0) ->
 
 
 # ============================================================================
-# FIRMWARE FETCHING (from fetch.py logic)
-# ============================================================================
-
-def fetch_firmware_url(url: str) -> Optional[str]:
-    """Fetch firmware download URL from Bambu Lab website using cloudscraper."""
-    logger.info(f"Fetching firmware page: {url}")
-    try:
-        scraper = cloudscraper.create_scraper()
-        response = scraper.get(url)
-        logger.info(f"Response status: {response.status_code}")
-        text = response.text
-        logger.debug(f"Response length: {len(text)} bytes")
-        
-        # Search for offline firmware URL in the raw HTML
-        pattern = r'https://public-cdn\.bblmw\.com/upgrade/device/offline/[^"]+\.zip'
-        match = re.search(pattern, text)
-        
-        if match:
-            href = match.group(0)
-            logger.info(f"Found firmware URL: {href}")
-            return href
-        
-        logger.warning("No firmware URL found in page")
-        if 'public-cdn' in text:
-            logger.debug("'public-cdn' found but pattern didn't match")
-        else:
-            logger.debug("'public-cdn' not in page - possible Cloudflare block")
-                    
-    except Exception as e:
-        logger.error(f"Error fetching firmware: {e}", exc_info=True)
-        console.print(f"[red]Error: {e}[/red]")
-    return None
-
-
-def parse_firmware_url(offline_url: str) -> Optional[FirmwareInfo]:
-    """Parse offline firmware URL to extract version info and build OTA URL."""
-    logger.info(f"Parsing firmware URL: {offline_url}")
-    
-    # Pattern: offline/{device}/{version}/{hash}/offline-{filename}.zip
-    # Example: offline/N1/01.07.00.00/3b63468a6f/offline-ota-n1_v01.07.00.00-20251024143133.zip
-    pattern = r"offline/([\w-]+)/([\d\.]+)/(\w+)/offline-([\w\-\.]+)\.zip"
-    match = re.search(pattern, offline_url)
-    
-    if match:
-        device_code, version, product_hash, filename = match.groups()
-        logger.info(f"Parsed: device={device_code}, version={version}, hash={product_hash}")
-        
-        # Build OTA JSON URL
-        # Example: https://public-cdn.bblmw.com/upgrade/device/N1/01.07.00.00/product/3b63468a6f/ota-n1_v01.07.00.00-20251024143133.json.sig
-        # Remove 'offline-' prefix from filename for OTA URL
-        ota_filename = filename.replace("offline-", "")
-        ota_url = (
-            f"https://public-cdn.bblmw.com/upgrade/device/{device_code}/"
-            f"{version}/product/{product_hash}/{ota_filename}.json.sig"
-        )
-        
-        logger.info(f"Built OTA URL: {ota_url}")
-        
-        return FirmwareInfo(
-            model=device_code,
-            version=version,
-            url=ota_url,
-            device_code=device_code
-        )
-    
-    logger.error(f"Failed to parse firmware URL: {offline_url}")
-    return None
-
-
-def fetch_all_firmware_versions(model: str) -> list[FirmwareInfo]:
-    """Fetch all available firmware versions for a model."""
-    if model not in FIRMWARE_PAGES:
-        return []
-    
-    url = FIRMWARE_PAGES[model]
-    device_code = PRINTER_MODELS[model]["code"]
-    
-    # Map model to device code in URL
-    device_url_code = {
-        "X1": "BL-P001", "X1E": "C13", "P1P": "C11", "P1S": "C11",
-        "A1": "N2S", "A1mini": "N1"
-    }.get(model, device_code)
-    
-    logger.info(f"Fetching all firmware versions for {model} ({device_url_code})")
-    
-    try:
-        scraper = cloudscraper.create_scraper()
-        response = scraper.get(url)
-        
-        # Find all firmware URLs
-        pattern = rf'https://public-cdn\.bblmw\.com/upgrade/device/offline/({device_url_code})/([\d\.]+)/(\w+)/offline-([\w\-\.]+)\.zip'
-        matches = re.findall(pattern, response.text)
-        
-        # Build firmware list (unique versions)
-        seen = set()
-        firmwares = []
-        for device, version, hash_id, filename in matches:
-            if version not in seen:
-                seen.add(version)
-                ota_url = f"https://public-cdn.bblmw.com/upgrade/device/{device}/{version}/product/{hash_id}/{filename.replace('offline-', '')}.json.sig"
-                firmwares.append(FirmwareInfo(
-                    model=model,
-                    version=version,
-                    url=ota_url,
-                    device_code=device
-                ))
-        
-        # Sort by version descending
-        firmwares.sort(key=lambda f: f.version, reverse=True)
-        logger.info(f"Found {len(firmwares)} versions: {[f.version for f in firmwares]}")
-        return firmwares
-        
-    except Exception as e:
-        logger.error(f"Error fetching firmware versions: {e}")
-        return []
-
-
-def fetch_firmware_for_model(model: str) -> Optional[FirmwareInfo]:
-    """Fetch firmware info for a specific model (latest or user selected)."""
-    firmwares = fetch_all_firmware_versions(model)
-    
-    if not firmwares:
-        console.print(f"  [red]{t('not_found')}[/red]: {model}")
-        return None
-    
-    # Show available versions
-    console.print(f"\n  [green]{t('found')}[/green] {len(firmwares)} versions:")
-    
-    table = Table()
-    table.add_column("#", style="cyan", justify="center")
-    table.add_column(t("version"), style="green")
-    
-    for i, fw in enumerate(firmwares, 1):
-        table.add_row(str(i), fw.version)
-    
-    console.print(table)
-    
-    choice = Prompt.ask(
-        "Select version (1 = latest)",
-        default="1"
-    )
-    
-    try:
-        idx = int(choice) - 1
-        if 0 <= idx < len(firmwares):
-            selected = firmwares[idx]
-            logger.info(f"User selected firmware version: {selected.version}")
-            return selected
-    except ValueError:
-        pass
-    
-    return firmwares[0]  # Default to latest
-
-
-# ============================================================================
 # MQTT UPDATER
 # ============================================================================
 
@@ -459,6 +433,11 @@ class MQTTUpdater:
         self.connected = False
         self._setup_client()
         logger.info(f"MQTTUpdater initialized for {printer.ip} (serial: {printer.serial})")
+        
+        self._upgrade_reply: Optional[dict] = None
+        self._upgrade_state: dict = {}
+        self._state_event = Event()
+        self._lock = Lock()
     
     def _setup_client(self):
         """Setup MQTT client with SSL."""
@@ -500,10 +479,24 @@ class MQTTUpdater:
         logger.info(f"MQTT disconnected: rc={reason_code}")
     
     def _on_message(self, client, userdata, msg):
-        """Log incoming messages."""
+        """Handle incoming MQTT messages."""
         try:
             payload = json.loads(msg.payload.decode())
             logger.debug(f"MQTT message on {msg.topic}: {json.dumps(payload, indent=2)}")
+            
+            # Capture upgrade reply
+            if isinstance(payload, dict) and "upgrade" in payload:
+                with self._lock:
+                    self._upgrade_reply = payload.get("upgrade")
+            
+            # Capture upgrade_state from print messages
+            if isinstance(payload, dict) and "print" in payload:
+                print_data = payload.get("print", {})
+                if "upgrade_state" in print_data:
+                    with self._lock:
+                        self._upgrade_state.update(print_data["upgrade_state"])
+                    self._state_event.set()
+                    
         except Exception:
             logger.debug(f"MQTT message on {msg.topic}: {msg.payload}")
     
@@ -536,7 +529,7 @@ class MQTTUpdater:
         self.client.loop_stop()
         self.client.disconnect()
     
-    def send_upgrade_command(self, firmware: FirmwareInfo) -> bool:
+    def send_upgrade_command(self, payload: dict, version: str) -> bool:
         """Send firmware upgrade command."""
         if not self.connected:
             logger.error("Cannot send upgrade command: not connected")
@@ -544,32 +537,11 @@ class MQTTUpdater:
         
         topic = f"device/{self.printer.serial}/request"
         
-        # Format for Chinese printers (region-locked)
-        payload = {
-            "user_id": "0",
-            "upgrade": {
-                "sequence_id": "0",
-                "command": "upgrade_history",
-                "src_id": 2,
-                "firmware_optional": {
-                    "firmware": {
-                        "version": firmware.version,
-                        "url": firmware.url,
-                        "force_update": False,
-                        "description": "",
-                        "status": "release"
-                    },
-                    "ams": []
-                }
-            }
-        }
-        
         logger.info(f"Sending upgrade command to {topic}")
         logger.info(f"Payload: {json.dumps(payload, indent=2)}")
         
         console.print(f"\n[bold]{t('sending_command')}[/bold]")
-        console.print(f"  {t('version')}: [cyan]{firmware.version}[/cyan]")
-        console.print(f"  URL: [dim]{firmware.url}[/dim]")
+        console.print(f"  {t('version')}: [cyan]{version}[/cyan]")
         
         try:
             result = self.client.publish(topic, json.dumps(payload))
@@ -580,11 +552,22 @@ class MQTTUpdater:
                 console.print(f"[green]{t('command_sent')}[/green]")
                 console.print(f"[yellow]{t('check_printer')}[/yellow]")
                 console.print(f"[yellow]{t('update_time')}[/yellow]")
+                
+                # Wait briefly for reply
+                time.sleep(2)
+                with self._lock:
+                    if self._upgrade_reply:
+                        console.print()
+                        console.print(Panel(
+                            json.dumps(self._upgrade_reply, ensure_ascii=False, indent=2),
+                            title="Printer reply",
+                            border_style="cyan"
+                        ))
+                
                 console.print()
                 console.print(Panel(
-                    f"[bold red]{t('warning_reboot')}[/bold red]\n\n"
-                    f"[bold cyan]{t('warning_step')}[/bold cyan]",
-                    title="⚠️ IMPORTANT / ВАЖНО",
+                    f"[bold red]{t('warning_text')}[/bold red]",
+                    title=t("warning_title"),
                     border_style="red"
                 ))
                 return True
@@ -594,6 +577,41 @@ class MQTTUpdater:
             logger.error(f"Error sending upgrade command: {e}", exc_info=True)
             console.print(f"[red]Error: {e}[/red]")
         return False
+    
+    def monitor_upgrade(self, timeout: float = 300.0):
+        """Monitor upgrade progress."""
+        console.print(f"\n[dim]{t('monitoring')}[/dim]")
+        
+        last_state = ""
+        start = time.time()
+        
+        try:
+            while (time.time() - start) < timeout:
+                if self._state_event.wait(timeout=5):
+                    self._state_event.clear()
+                    
+                    with self._lock:
+                        state = self._upgrade_state.copy()
+                    
+                    state_json = json.dumps(state, ensure_ascii=False, indent=2)
+                    if state_json != last_state:
+                        last_state = state_json
+                        console.print(Panel(
+                            state_json,
+                            title="upgrade_state",
+                            border_style="cyan"
+                        ))
+                        
+                        # Check for terminal states
+                        status = state.get("status", "")
+                        if status in ("UPGRADE_SUCCESS", "IDLE") and state.get("progress") == "100":
+                            console.print("[green]✓ Update completed successfully![/green]")
+                            break
+                        elif status == "UPGRADE_FAIL":
+                            console.print("[red]✗ Update failed![/red]")
+                            break
+        except KeyboardInterrupt:
+            console.print("\n[dim]Monitoring stopped.[/dim]")
 
 
 # ============================================================================
@@ -629,11 +647,12 @@ def select_model() -> str:
     table = Table(title=t("select_model"))
     table.add_column("#", style="cyan", justify="center")
     table.add_column("Model", style="green")
+    table.add_column(t("target_version"), style="yellow")
     
-    models = list(PRINTER_MODELS.keys())
-    for i, model in enumerate(models, 1):
-        info = PRINTER_MODELS[model]
-        table.add_row(str(i), info["name"])
+    models = list(FIRMWARE_PAYLOADS.keys())
+    for i, model_key in enumerate(models, 1):
+        model = FIRMWARE_PAYLOADS[model_key]
+        table.add_row(str(i), model["name"], model["version"])
     
     console.print(table)
     
@@ -646,7 +665,7 @@ def select_model() -> str:
     except ValueError:
         pass
     
-    return "P1S"  # Default
+    return "A1"
 
 
 # ============================================================================
@@ -657,7 +676,6 @@ def main():
     """Main application entry point."""
     global LANG
     
-    # Select language first
     LANG = select_language()
     logger.info(f"Language selected: {LANG}")
     
@@ -688,59 +706,43 @@ def main():
     
     # Step 3: Model
     console.print(f"\n[bold cyan]{t('step3_title')}[/bold cyan]")
-    model = select_model()
-    logger.info(f"User selected model: {model}")
+    model_key = select_model()
+    logger.info(f"User selected model: {model_key}")
     
-    # Step 4: Fetch firmware
+    firmware_data = FIRMWARE_PAYLOADS[model_key]
+    
+    # Step 4: Confirm
     console.print(f"\n[bold cyan]{t('step4_title')}[/bold cyan]")
-    
-    firmware = fetch_firmware_for_model(model)
-    
-    if not firmware:
-        logger.error(f"Could not find firmware for model: {model}")
-        console.print(f"[red]{t('firmware_not_found')} {model}[/red]")
-        
-        if Confirm.ask(t("enter_url_manually")):
-            url = Prompt.ask(t("enter_firmware_url"))
-            version = Prompt.ask(t("enter_version"))
-            firmware = FirmwareInfo(
-                model=model,
-                version=version,
-                url=url,
-                device_code=PRINTER_MODELS[model]["code"]
-            )
-            logger.info(f"User entered manual firmware: {url} v{version}")
-        else:
-            show_log_info()
-            return
-    else:
-        logger.info(f"Found firmware: {firmware.version} - {firmware.url}")
-    
-    # Step 5: Confirm
-    console.print(f"\n[bold cyan]{t('step5_title')}[/bold cyan]")
     
     table = Table(title=t("update_summary"))
     table.add_column(t("param"), style="cyan")
     table.add_column(t("value"), style="green")
     table.add_row("IP", ip)
     table.add_row("Serial", serial)
-    table.add_row("Model", PRINTER_MODELS[model]["name"])
-    table.add_row(t("version"), firmware.version)
+    table.add_row("Model", firmware_data["name"])
+    table.add_row(t("target_version"), firmware_data["version"])
     
     console.print(table)
+    
+    console.print()
+    console.print(Panel(
+        f"[bold yellow]{t('warning_text')}[/bold yellow]",
+        title=t("warning_title"),
+        border_style="yellow"
+    ))
     
     if not Confirm.ask(f"\n[bold yellow]{t('proceed_update')}[/bold yellow]"):
         console.print(f"[dim]{t('cancelled')}[/dim]")
         return
     
-    # Step 6: Update
-    console.print(f"\n[bold cyan]{t('step6_title')}[/bold cyan]")
+    # Step 5: Update
+    console.print(f"\n[bold cyan]{t('step5_title')}[/bold cyan]")
     
     printer = BambuPrinter(
         name="Bambu Printer",
         ip=ip,
         serial=serial,
-        model=model,
+        model=model_key,
         access_code=access_code
     )
     
@@ -755,24 +757,25 @@ def main():
         return
     
     try:
-        updater.send_upgrade_command(firmware)
+        if updater.send_upgrade_command(firmware_data["payload"], firmware_data["version"]):
+            # Offer to monitor
+            if Confirm.ask(f"\n{t('monitor_prompt')}", default=True):
+                updater.monitor_upgrade()
     finally:
         updater.disconnect()
     
     console.print(f"\n[bold]{t('done')}[/bold]")
-    
-    # Show log file path
     show_log_info()
 
 
 def parse_args():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Bambu Lab Firmware Updater"
+        description="Bambu Lab Firmware Updater for Chinese region-locked printers"
     )
     parser.add_argument("--ip", help="Printer IP address")
     parser.add_argument("--serial", help="Printer serial number")
-    parser.add_argument("--model", choices=list(PRINTER_MODELS.keys()), help="Printer model")
+    parser.add_argument("--model", choices=list(FIRMWARE_PAYLOADS.keys()), help="Printer model")
     parser.add_argument("--code", help="Access code (8 digits)")
     parser.add_argument("--lang", choices=["en", "ru"], default="en", help="Language")
     parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
@@ -790,7 +793,11 @@ def main_cli():
         LANG = args.lang
         display_banner()
         
+        firmware_data = FIRMWARE_PAYLOADS[args.model]
+        
         console.print(f"\n[cyan]Direct update mode[/cyan]")
+        console.print(f"  Model: {firmware_data['name']}")
+        console.print(f"  Version: {firmware_data['version']}")
         
         printer = BambuPrinter(
             name="CLI",
@@ -800,11 +807,6 @@ def main_cli():
             access_code=args.code
         )
         
-        firmware = fetch_firmware_for_model(args.model)
-        if not firmware:
-            console.print(f"[red]{t('firmware_not_found')} {args.model}[/red]")
-            return
-        
         if not args.yes:
             if not Confirm.ask(t("proceed_update")):
                 return
@@ -812,7 +814,7 @@ def main_cli():
         updater = MQTTUpdater(printer)
         if updater.connect():
             try:
-                updater.send_upgrade_command(firmware)
+                updater.send_upgrade_command(firmware_data["payload"], firmware_data["version"])
             finally:
                 updater.disconnect()
         return

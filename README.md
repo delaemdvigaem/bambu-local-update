@@ -1,12 +1,34 @@
 # 🖨️ Bambu Lab Firmware Updater
 
-**Обновление китайских (region-locked) принтеров Bambu Lab через локальную сеть.**
+**[🇷🇺 Русский](#ru) | [🇬🇧 English](#en)**
 
-> ⚠️ Эта программа предназначена для **китайских принтеров**, которые не могут обновляться через официальное облако из-за региональной блокировки.
+---
 
-**Работает на:** Windows, Linux, macOS
+<a name="ru"></a>
+## 🇷🇺 Русский
 
-## 📥 Скачивание
+### Описание
+
+CLI-утилита для обновления **китайских (region-locked)** 3D-принтеров Bambu Lab до последней версии прошивки, которая ещё поддерживает MQTT-обновления.
+
+> ⚠️ **Важно:** После обновления до этих версий, дальнейшие обновления через MQTT будут заблокированы. Последующие обновления только через SD-карту или официальное приложение.
+
+### Поддерживаемые принтеры и версии
+
+| Модель | Целевая версия |
+|--------|----------------|
+| A1 | 01.04.00.00 |
+| A1 Mini | 01.04.00.00 |
+| P1P / P1S | 01.07.00.00 |
+| X1 / X1 Carbon | 01.08.05.00 |
+| X1E | 01.01.02.00 |
+
+### ❌ Не поддерживается
+
+- **Глобальные принтеры (Европа, США)** — заблокированы с января 2025, ошибка 302/305
+- Обновление до версий новее указанных выше
+
+### Скачивание
 
 Скачайте готовый файл для вашей системы из [Releases](../../releases):
 
@@ -14,12 +36,12 @@
 |---------|------|
 | 🪟 Windows | `bambu-updater-windows-x64.exe` |
 | 🐧 Linux | `bambu-updater-linux-x64` |
-| 🍎 macOS (Intel) | `bambu-updater-macos-x64` |
-| 🍎 macOS (M1/M2/M3) | `bambu-updater-macos-arm64` |
+| 🍎 macOS Intel | `bambu-updater-macos-x64` |
+| 🍎 macOS M1/M2/M3 | `bambu-updater-macos-arm64` |
 
-## 🚀 Запуск
+### Запуск
 
-**Windows:** Дважды кликните на `bambu-updater-windows-x64.exe`
+**Windows:** Дважды кликните на `.exe` файл
 
 **Linux/macOS:**
 ```bash
@@ -27,97 +49,113 @@ chmod +x bambu-updater-linux-x64
 ./bambu-updater-linux-x64
 ```
 
-## 📋 Перед запуском
+### Перед запуском
 
-Вам понадобятся 3 вещи с принтера:
+Вам понадобятся данные с принтера:
 
-### 1. IP-адрес и Access Code
-На принтере: **Settings → Network → LAN Only Mode**
-- Включите LAN Only Mode если выключен
-- Запишите **IP Address** (например `192.168.1.49`)
-- Запишите **Access Code** (8 цифр)
+| Параметр | Где найти |
+|----------|-----------|
+| **IP-адрес** | Settings → Network → LAN Only Mode |
+| **Access Code** | Settings → Network → LAN Only Mode |
+| **Serial Number** | Settings → Device |
 
-### 2. Serial Number
-На принтере: **Settings → Device**
-- Запишите **Serial Number** (например `01P00A123456789`)
+> 💡 Включите **LAN Only Mode** если он выключен
 
-## 🖨️ Поддерживаемые принтеры
+### Что дальше?
 
-- ✅ Bambu Lab X1 / X1 Carbon
-- ✅ Bambu Lab X1E
-- ✅ Bambu Lab P1P / P1S
-- ✅ Bambu Lab A1
-- ✅ Bambu Lab A1 Mini
+После обновления через эту утилиту, для дальнейших обновлений используйте:
+- **SD-карту** — скачайте offline-прошивку с сайта Bambu Lab
+- **Официальное приложение** Bambu Studio / Bambu Handy
 
-## 📖 Как использовать
-
-1. Запустите программу
-2. Введите **IP-адрес** принтера
-3. Введите **Access Code** (8 цифр)
-4. Введите **Serial Number**
-5. Выберите **модель** принтера
-6. Подтвердите обновление
-
-Программа автоматически:
-- Найдёт последнюю версию прошивки на сайте Bambu Lab
-- Подключится к принтеру через MQTT
-- Отправит команду обновления
-
-## ⚡ Быстрый режим (командная строка)
+### Сборка из исходников
 
 ```bash
-./bambu-updater-linux-x64 --ip 192.168.1.49 --serial 01P00A123456 --model P1S --code 12345678 -y
-```
-
-Доступные параметры:
-- `--ip` — IP-адрес принтера
-- `--serial` — Serial Number принтера  
-- `--model` — Модель (X1, X1E, P1P, P1S, A1, A1mini)
-- `--code` — Access Code (8 цифр)
-- `-y` — Пропустить подтверждение
-
-## 🛠️ Сборка из исходников
-
-```bash
-# Установка зависимостей
 pip install -r requirements.txt
-
-# Запуск
 python bambu_updater.py
-
-# Сборка в исполняемый файл
-pip install pyinstaller
-python build.py
 ```
 
-## ⚠️ Важно
+### Если что-то не работает
 
-- ⏳ Обновление занимает 10-30 минут
-- 🔌 Не выключайте принтер во время обновления  
-- 📶 Принтер должен быть в той же сети что и компьютер
+Программа создаёт лог-файл `bambu_updater_*.log` — отправьте его для диагностики.
 
-## 🔄 Рекомендации по обновлению
+---
 
-### Обновляйтесь пошагово!
+<a name="en"></a>
+## 🇬🇧 English
 
-Если у вас старая прошивка, **не прыгайте сразу на последнюю версию**. Обновляйтесь по одной версии:
+### Description
 
+CLI tool for updating **Chinese (region-locked)** Bambu Lab 3D printers to the last firmware version that still supports MQTT updates.
+
+> ⚠️ **Important:** After updating to these versions, further MQTT updates will be blocked. Future updates require SD card or official app only.
+
+### Supported Printers and Versions
+
+| Model | Target Version |
+|-------|----------------|
+| A1 | 01.04.00.00 |
+| A1 Mini | 01.04.00.00 |
+| P1P / P1S | 01.07.00.00 |
+| X1 / X1 Carbon | 01.08.05.00 |
+| X1E | 01.01.02.00 |
+
+### ❌ Not Supported
+
+- **Global printers (Europe, USA)** — blocked since January 2025, error 302/305
+- Updates to versions newer than those listed above
+
+### Download
+
+Download the file for your system from [Releases](../../releases):
+
+| System | File |
+|--------|------|
+| 🪟 Windows | `bambu-updater-windows-x64.exe` |
+| 🐧 Linux | `bambu-updater-linux-x64` |
+| 🍎 macOS Intel | `bambu-updater-macos-x64` |
+| 🍎 macOS M1/M2/M3 | `bambu-updater-macos-arm64` |
+
+### Running
+
+**Windows:** Double-click the `.exe` file
+
+**Linux/macOS:**
+```bash
+chmod +x bambu-updater-linux-x64
+./bambu-updater-linux-x64
 ```
-01.03.xx → 01.04.00.00 → 01.05.00.00 → 01.06.00.00 → 01.07.00.00
+
+### Before You Start
+
+You'll need these from your printer:
+
+| Parameter | Where to find |
+|-----------|---------------|
+| **IP Address** | Settings → Network → LAN Only Mode |
+| **Access Code** | Settings → Network → LAN Only Mode |
+| **Serial Number** | Settings → Device |
+
+> 💡 Enable **LAN Only Mode** if it's disabled
+
+### What's Next?
+
+After updating via this tool, for future updates use:
+- **SD card** — download offline firmware from Bambu Lab website
+- **Official app** Bambu Studio / Bambu Handy
+
+### Building from Source
+
+```bash
+pip install -r requirements.txt
+python bambu_updater.py
 ```
 
-### Если обновление зависло или выдало ошибку:
+### Troubleshooting
 
-1. **Перезагрузите принтер** (выключите и включите)
-2. Запустите программу снова
-3. Попробуйте ту же версию ещё раз
+The program creates a log file `bambu_updater_*.log` — send it for diagnostics.
 
-## 🐛 Если что-то не работает
+---
 
-Программа создаёт лог-файл `bambu_updater_XXXXXX.log` в текущей папке.
+## License
 
-Если возникли проблемы, отправьте этот файл для диагностики.
-
-## 📄 Лицензия
-
-MIT License
+MIT
